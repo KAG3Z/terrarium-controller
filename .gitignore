@@ -1,0 +1,21 @@
+# --- Локальные учётные данные / local credentials -------------------------
+# Пароли OTA и точки доступа. Шаблон — wifiController_v5/secrets.example.h
+secrets.h
+
+# --- Артефакты сборки Arduino / Arduino build output ----------------------
+# arduino-cli --export-binaries кладёт сюда .bin/.elf/.map (десятки МБ)
+build/
+*.bin
+*.elf
+*.map
+*.hex
+
+# --- Arduino IDE ----------------------------------------------------------
+.vscode/
+.theia/
+*.swp
+
+# --- ОС -------------------------------------------------------------------
+Thumbs.db
+desktop.ini
+.DS_Store
