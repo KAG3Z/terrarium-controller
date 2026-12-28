@@ -58,6 +58,8 @@ void applyControls();
 String jsonEscape(const String& in);
 void parseHM(const String& v, uint8_t& h, uint8_t& m);   // нужен mqtt_ha.ino
 void acSetManual(uint8_t mode, const char* src);         // нужен mqtt_ha.ino
+void relaySetManual(uint8_t idx, uint8_t mode, const char* src); // нужен mqtt_ha.ino
+String agoStr(unsigned long sinceMs);                    // нужен mqtt_ha.ino
 bool isDayPeriod(int h, int m);
 String ipStr();
 // ---- MQTT / Home Assistant (реализация в mqtt_ha.ino) ----
@@ -66,6 +68,7 @@ void mqttTick();
 void mqttPublishState();
 void mqttReconnectRequest();
 String mqttStatusText();
+extern uint16_t mqttRetainedSuspects;   // определена в mqtt_ha.ino
 
 // ---- HTTP prototypes ----
 void handleRoot(); void handleSettings(); void handleSave();
@@ -116,6 +119,15 @@ bool bootOverrideNotice=false;
 // (диагностический сенсор) и в веб-интерфейсе. Нужно именно для разбора
 // ситуаций «режим сам переключился».
 String acLastModeSrc="загрузка";
+unsigned long acLastModeMs=0;        // millis() последней смены; 0 = с момента загрузки не менялся
+
+// То же самое для четырёх реле. Раньше источник писался только для
+// кондиционера, и если «сам» переключался свет или обогрев — узнать виновника
+// было нечем. Индексы как в S.manual[]: 0=свет, 1=УФ, 2=обогрев, 3=резерв.
+String relayLastModeSrc[4] = {"загрузка","загрузка","загрузка","загрузка"};
+unsigned long relayLastModeMs[4] = {0,0,0,0};
+const char* const RELAY_NAMES[4] = {"Свет R1","УФ R2","Обогрев R3","Реле R4"};
+
 unsigned long ac_spam_started_ms=0;
 const unsigned long AC_SPAM_MAX_MS = 10UL*60UL*1000UL; // автостоп спам-режима
 
@@ -134,7 +146,7 @@ LiquidCrystal_I2C lcd(LCD_ADDR,16,2);
 bool lcd_present = false;
 RTC_DS3231 rtc; bool rtc_ok=false;
 DHT dht1(PIN_DHT1,DHTTYPE), dht2(PIN_DHT2,DHTTYPE);
-const char* FW_VERSION = "Terrarium v3.6.1 2026-12-07 (креды вынесены в secrets.h)";
+const char* FW_VERSION = "Terrarium v3.7.0 2026-12-28 (диагностика источников режимов)";
 
 // Состояние реле держим в памяти: digitalRead() по пину, настроенному как
 // OUTPUT, на ESP32 читает не уровень линии, а ноль (входной буфер отключён).
@@ -414,8 +426,35 @@ void acSetManual(uint8_t mode, const char* src){
     Serial.printf("[AC] режим %u -> %u (источник: %s)\n",
                   (unsigned)S.ac_manual, (unsigned)mode, src ? src : "?");
     acLastModeSrc = src ? String(src) : String("?");
+    acLastModeMs = millis();
   }
   S.ac_manual = mode;
+}
+
+// Единственная точка записи ручного режима реле — зеркало acSetManual().
+// Всё, что меняет S.manual[], обязано идти через неё, иначе смена режима
+// окажется без следа и разбирать «почему переключилось само» будет нечем.
+void relaySetManual(uint8_t idx, uint8_t mode, const char* src){
+  if(idx > 3 || mode > 2) return;            // мусор не пишем
+  if(S.manual[idx] != mode){
+    Serial.printf("[RELAY] %s: режим %u -> %u (источник: %s)\n",
+                  RELAY_NAMES[idx], (unsigned)S.manual[idx], (unsigned)mode,
+                  src ? src : "?");
+    relayLastModeSrc[idx] = src ? String(src) : String("?");
+    relayLastModeMs[idx] = millis();
+  }
+  S.manual[idx] = mode;
+}
+
+// «15 мин назад» вместо голого millis() — чтобы по дашборду сразу было видно,
+// свежая это смена режима или она висит с прошлой недели.
+String agoStr(unsigned long sinceMs){
+  if(sinceMs == 0) return "с загрузки";
+  unsigned long d = (millis() - sinceMs) / 1000UL;
+  if(d < 60)    return String(d) + " с назад";
+  if(d < 3600)  return String(d / 60UL) + " мин назад";
+  if(d < 86400) return String(d / 3600UL) + " ч назад";
+  return String(d / 86400UL) + " сут назад";
 }
 
 // Блокирующие настройки — берём мьютекс, т.к. пишем и из loop(), и из задачи бота.
@@ -487,7 +526,8 @@ void processTelegramCommand(const String& cmd) {
             "/uv_on / /uv_off / /uv_auto - УФ-лампа\n"
             "/heat_on / /heat_off / /heat_auto - обогрев\n"
             "/ac_on / /ac_off / /ac_auto - кондиционер\n"
-            "/ac_temp <t> - уставка кондиционера";
+            "/ac_temp <t> - уставка кондиционера\n"
+            "/who - кто последним менял режимы (диагностика)";
   } 
   else if (text == "/state" || text == "/temp") {
     reply = "📊 Состояние системы:\n";
@@ -509,48 +549,60 @@ void processTelegramCommand(const String& cmd) {
     }
     reply += "🕒 Время: " + timeStr();
   }
+  // Отдельная команда, а не часть /state: источники нужны при разборе
+  // инцидента, а в обычной сводке это лишний шум.
+  else if (text == "/who") {
+    reply = "🔎 Кто последним менял ручные режимы:\n";
+    for (int i = 0; i < 4; i++) {
+      reply += String(RELAY_NAMES[i]) + ": " + relayLastModeSrc[i] +
+               " (" + agoStr(relayLastModeMs[i]) + ")\n";
+    }
+    reply += "Кондиционер: " + acLastModeSrc + " (" + agoStr(acLastModeMs) + ")\n";
+    reply += "MQTT-команд сразу после подписки: " + String(mqttRetainedSuspects) +
+             (mqttRetainedSuspects ? " ⚠️ похоже на retained в брокере" : " (норма)");
+  }
   else if (text == "/light_on") {
-    S.manual[0] = 2;
+    relaySetManual(0, 2, "telegram /light_on");
     saveSettings();
     reply = "💡 Дневной свет переведен в режим: Принудительно ВКЛ";
   }
   else if (text == "/light_off") {
-    S.manual[0] = 1;
+    relaySetManual(0, 1, "telegram /light_off");
     saveSettings();
     reply = "💡 Дневной свет переведен в режим: Принудительно ВЫКЛ";
   }
   else if (text == "/light_auto") {
-    S.manual[0] = 0;
+    relaySetManual(0, 0, "telegram /light_auto");
     saveSettings();
     reply = "💡 Дневной свет переведен в режим: АВТО";
   }
   else if (text == "/uv_on") {
-    S.manual[1] = 2;
+    relaySetManual(1, 2, "telegram /uv_on");
     saveSettings();
     reply = "☀️ УФ-лампа переведена в режим: Принудительно ВКЛ";
   }
   else if (text == "/uv_off") {
-    S.manual[1] = 1;
+    relaySetManual(1, 1, "telegram /uv_off");
     saveSettings();
     reply = "☀️ УФ-лампа переведена в режим: Принудительно ВЫКЛ";
   }
   else if (text == "/uv_auto") {
-    S.manual[1] = 0;
+    relaySetManual(1, 0, "telegram /uv_auto");
     saveSettings();
     reply = "☀️ УФ-лампа переведена в режим: АВТО";
   }
   else if (text == "/heat_on") {
-    S.manual[2] = 2;
+    relaySetManual(2, 2, "telegram /heat_on");
     saveSettings();
     reply = "🔥 Обогрев переведен в режим: Принудительно ВКЛ";
   }
   else if (text == "/heat_off") {
-    S.manual[2] = 1;
+    relaySetManual(2, 1, "telegram /heat_off");
     saveSettings();
     reply = "🔥 Обогрев переведен в режим: Принудительно ВЫКЛ";
   }
   else if (text == "/heat_auto") {
-    S.manual[2] = 0;
+    relaySetManual(2, 0, "telegram /heat_auto");
     saveSettings();
     reply = "🔥 Обогрев переведен в режим: АВТО";
   }
@@ -619,8 +671,14 @@ bool tgPost(const String& path, const String& body, String* respOut) {
 }
 
 void telegramTask(void* param) {
-  long lastUpdateId = -1;   // -1 = взять только последнее обновление и пропустить
-  bool offsetPrimed = false; // накопившийся до старта бэклог команд
+  // nextOffset — то, что уходит в getUpdates?offset=. Смысл по API Telegram:
+  // «отдай обновления с id >= offset и подтверди (удали на сервере) всё, что
+  // меньше». Отрицательный offset — особый случай: «отдай последние |offset|
+  // обновлений», и при этом НИЧЕГО не подтверждается. Поэтому задерживаться
+  // на отрицательном значении в рабочем режиме нельзя: сервер будет бесконечно
+  // возвращать одно и то же сообщение, а мы — бесконечно его выполнять.
+  long nextOffset = -1;
+  bool primed = false;      // пока false — только выясняем позицию, команды не выполняем
 
   while (true) {
     bool netReady = staOk && WiFi.status() == WL_CONNECTED
@@ -644,11 +702,12 @@ void telegramTask(void* param) {
 
     // 2) входящие
     String resp;
-    String path = "/getUpdates?offset=" + String(lastUpdateId) + "&timeout=5"
+    String path = "/getUpdates?offset=" + String(nextOffset) + "&timeout=5"
                   "&allowed_updates=[\"message\"]";
     if (tgPost(path, "", &resp)) {
       int idx = 0;
-      long maxId = lastUpdateId;
+      long maxSeen = -1;     // максимальный id именно в ЭТОМ ответе
+      bool sawAny = false;   // пришло ли вообще хоть одно обновление
       // Разбираем по update_id: у каждого апдейта он идёт первым полем,
       // поэтому "chat"/"text" ищем только внутри границ текущего апдейта.
       while ((idx = resp.indexOf("\"update_id\":", idx)) != -1) {
@@ -659,9 +718,21 @@ void telegramTask(void* param) {
         int next = resp.indexOf("\"update_id\":", idEnd);
         int limit = (next == -1) ? resp.length() : next;
 
-        if (updId >= maxId) maxId = updId;
+        // id у Telegram всегда положительный; 0 означает, что распарсить не
+        // удалось (обрезанный ответ). Такой записи нельзя верить — ни
+        // выполнять её, ни двигать по ней offset.
+        if (updId <= 0) { idx = limit; continue; }
 
-        if (offsetPrimed) {
+        sawAny = true;
+        if (updId > maxSeen) maxSeen = updId;
+
+        // Telegram повторно присылает неподтверждённые обновления после
+        // каждого запроса, не дошедшего до сервера, — на слабом сигнале это
+        // рутина. Без этой проверки одна команда выполнялась столько раз,
+        // сколько её переслали: отсюда и шли очереди одинаковых ответов.
+        bool alreadyHandled = primed && (updId < nextOffset);
+
+        if (primed && !alreadyHandled) {
           int chatIdx = resp.indexOf("\"chat\":", idEnd);
           int textIdx = resp.indexOf("\"text\":", idEnd);
           if (chatIdx != -1 && chatIdx < limit && textIdx != -1 && textIdx < limit) {
@@ -683,9 +754,22 @@ void telegramTask(void* param) {
         }
         idx = limit;
       }
-      if (maxId >= 0) lastUpdateId = maxId + 1;
-      // Первый цикл только выставляет offset — старые команды не выполняем.
-      offsetPrimed = true;
+
+      // Сдвигаем offset ТОЛЬКО если что-то действительно пришло. Раньше он рос
+      // на +1 в каждом пустом опросе (то есть примерно каждые 5 секунд) и за
+      // час убегал на сотни вперёд. После этого Telegram на такой offset молча
+      // подтверждал и удалял новые команды, не отдавая их нам, — бот «глох».
+      if (sawAny && maxSeen + 1 > nextOffset) nextOffset = maxSeen + 1;
+
+      if (!primed) {
+        // Первый успешный опрос только синхронизирует позицию: накопившийся
+        // за время простоя бэклог команд не выполняем. Если очередь пуста,
+        // оставлять offset = -1 нельзя (см. комментарий к nextOffset) —
+        // переходим на 0, что по API означает «всё, что ещё не подтверждено».
+        if (!sawAny) nextOffset = 0;
+        primed = true;
+      }
+      DBG("[TG] offset=%ld, обновлений в ответе: %s", nextOffset, sawAny ? "есть" : "нет");
     }
 
     vTaskDelay(pdMS_TO_TICKS(500));
@@ -1409,12 +1493,20 @@ void handleRoot(){
      "<br><small>T1 — зона прогрева; T2 — зона тени</small></div>";
 
   s+="<div class=card><b>Relays</b><br>";
-  s+="Daylight (R1): "+String(relayGet(0)?"ON":"OFF")+" (mode "+String(S.manual[0])+")<br>";
-  s+="UV (R2): "+String(relayGet(1)?"ON":"OFF")+" (mode "+String(S.manual[1])+")<br>";
-  s+="Heat (R3): "+String(relayGet(2)?"ON":"OFF")+" (mode "+String(S.manual[2])+")<br>";
-  s+="Relay4 (R4): "+String(relayGet(3)?"ON":"OFF")+" (mode "+String(S.manual[3])+")<br>";
+  // Для каждого канала показываем не только режим, но и кто его поставил и
+  // когда — без этого разбор «почему переключилось само» упирается в догадки.
+  {
+    const char* label[4] = {"Daylight (R1)","UV (R2)","Heat (R3)","Relay4 (R4)"};
+    for(int i=0;i<4;i++){
+      s+=String(label[i])+": "+String(relayGet(i)?"ON":"OFF")+
+         " (mode "+String(S.manual[i])+
+         // Источник — всегда одна из наших констант, не пользовательский ввод.
+         ", задал: "+relayLastModeSrc[i]+
+         ", "+agoStr(relayLastModeMs[i])+")<br>";
+    }
+  }
   s+="AC (LG): "+String(ac_is_on?"ON":"OFF")+" (mode "+String(S.ac_manual)+
-     ", задал: "+acLastModeSrc+")<br>";
+     ", задал: "+acLastModeSrc+", "+agoStr(acLastModeMs)+")<br>";
   if(acOffVerify){
     s+="<span style='color:#b26a00'>Контроль выключения: повторов "+
        String(acOffRetries)+", идёт "+String((millis()-acOffVerifyStart)/60000UL)+
@@ -1688,17 +1780,17 @@ void handleSave(){
   // MQTT), а режим с тех пор сменили с /ac, из телеграма или из Home
   // Assistant — старое значение из такой формы молча возвращало всё в AUTO.
   // Скрытое поле "<имя>w" хранит значение на момент отрисовки страницы.
-  auto applyMode=[&](const char* arg,const char* wasArg,uint8_t &dst){
+  auto applyMode=[&](const char* arg,const char* wasArg,uint8_t idx){
     if(!server.hasArg(arg)) return;
     int v=server.arg(arg).toInt();
     if(v<0 || v>2) return;
     if(server.hasArg(wasArg) && server.arg(wasArg).toInt()==v) return; // не трогал
-    dst=(uint8_t)v;
+    relaySetManual(idx, (uint8_t)v, "web /settings");
   };
-  applyMode("mD","mDw",S.manual[0]);
-  applyMode("mU","mUw",S.manual[1]);
-  applyMode("mH","mHw",S.manual[2]);
-  applyMode("m4","m4w",S.manual[3]);
+  applyMode("mD","mDw",0);
+  applyMode("mU","mUw",1);
+  applyMode("mH","mHw",2);
+  applyMode("m4","m4w",3);
 
   if(server.hasArg("acOnD")) S.ac_on_day=server.arg("acOnD").toFloat();
   if(server.hasArg("acOffD")) S.ac_off_day=server.arg("acOffD").toFloat();
@@ -3031,7 +3123,7 @@ void handleLine(String line){
       if(n==S.lamp_map[2]) idx=2;
       if(n==4) idx=3;
       if(idx>=0){
-        S.manual[idx]=0; saveSettings(); Serial.println("OK AUTO");
+        relaySetManual((uint8_t)idx, 0, "serial AUTO"); saveSettings(); Serial.println("OK AUTO");
       } else {
         Serial.println("ERR");
       }
@@ -3045,7 +3137,7 @@ void handleLine(String line){
     if(n==S.lamp_map[2]) idx=2;
     if(n==4) idx=3;
     if(idx>=0){
-      S.manual[idx]=(a=="OFF"?1:2);
+      relaySetManual((uint8_t)idx, (a=="OFF"?1:2), a=="OFF" ? "serial OFF" : "serial ON");
       saveSettings();
     }
     Serial.println("OK");

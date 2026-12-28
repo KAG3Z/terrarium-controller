@@ -8,6 +8,39 @@ Versions come from the `FW_VERSION` string in the main sketch.
 Before the repository was published, history lived only in that string, so only
 the most recent releases are reconstructed here.
 
+## v3.7.0 — 2026-12-28
+
+Диагностика: кто меняет ручные режимы.
+Diagnostics: who changes the manual overrides.
+
+- Все изменения ручного режима реле идут через единственную точку записи
+  `relaySetManual()` с указанием источника — как было сделано для
+  кондиционера. Раньше MQTT, веб и Serial писали в `S.manual[]` напрямую, и
+  выяснить, кто переключил свет или обогрев, было нечем.
+  All relay override changes now go through a single `relaySetManual()` that
+  records the source, mirroring what the AC already had.
+- Источник и давность последней смены видны на дашборде, в Home Assistant
+  (4 новых диагностических сенсора) и по новой команде бота `/who`.
+  The source and how long ago it changed are visible on the dashboard, in Home
+  Assistant (4 new diagnostic sensors) and via the new `/who` bot command.
+- Команды MQTT, пришедшие в первые 3 секунды после подписки, помечаются как
+  вероятные retained-сообщения: громкая строка в Serial, пометка в источнике и
+  счётчик, выведенный отдельным сенсором в Home Assistant.
+  MQTT commands arriving within 3 seconds of subscribing are flagged as likely
+  retained replays, with a loud serial line, a marked source and a counter
+  exposed as its own Home Assistant sensor.
+
+## v3.6.2 — 2026-12-28
+
+- Исправлен повтор команд Telegram: `offset` в `getUpdates` не
+  инициализировался, если первый опрос возвращал пустой ответ, сдвигался даже
+  при отсутствии обновлений и не защищал от повторной доставки. В результате
+  одна команда выполнялась десятки раз, а со временем бот переставал видеть
+  новые сообщения.
+  Fixed Telegram command replay: the `getUpdates` offset was left
+  uninitialised when the first poll came back empty, advanced even when
+  nothing arrived, and had no guard against re-delivery.
+
 ## v3.6.1 — 2026-12-07
 
 Подготовка к публикации. Поведение устройства не изменилось.

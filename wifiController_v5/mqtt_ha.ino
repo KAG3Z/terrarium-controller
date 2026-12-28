@@ -34,6 +34,15 @@ String mqttTopCmd;       // <base>/cmd/
 bool mqttDiscoverySent = false;
 unsigned long mqttLastTry = 0;
 unsigned long mqttLastState = 0;
+// Момент последней подписки. PubSubClient не отдаёт в колбэк флаг retained,
+// поэтому отличить «человек нажал в HA» от «брокер переиграл залипшее
+// retained-сообщение» можно только по времени: retained прилетают сразу после
+// subscribe. Всё, что пришло в первые секунды после подключения, помечаем как
+// подозрительное — это и есть главный инструмент для разбора «переключилось само».
+unsigned long mqttSubscribedMs = 0;
+const unsigned long MQTT_RETAINED_WINDOW_MS = 3000;
+// Сколько команд прилетело в это окно с момента загрузки — счётчик виден в HA.
+uint16_t mqttRetainedSuspects = 0;
 uint8_t mqttFails = 0;
 
 const unsigned long MQTT_STATE_EVERY_MS = 15000;   // регулярная отправка показаний
@@ -226,6 +235,18 @@ void mqttPublishDiscovery() {
   // именно это отвечает на вопрос «почему режим вернулся в AUTO».
   mqttCfgSensor("ac_src", "AC · источник режима", "acsrc", "", "", "mdi:gesture-tap", true);
 
+  // --- Диагностика: кто и когда менял ручной режим каждого реле ---
+  // Нужно, чтобы «переключилось само» перестало быть загадкой: в HA видно
+  // источник (telegram / web / MQTT/HA / serial) и давность последней смены.
+  mqttCfgSensor("r1_src", "Свет R1 · источник режима",   "r1src", "", "", "mdi:gesture-tap", true);
+  mqttCfgSensor("r2_src", "УФ R2 · источник режима",     "r2src", "", "", "mdi:gesture-tap", true);
+  mqttCfgSensor("r3_src", "Обогрев R3 · источник режима","r3src", "", "", "mdi:gesture-tap", true);
+  mqttCfgSensor("r4_src", "Реле R4 · источник режима",   "r4src", "", "", "mdi:gesture-tap", true);
+  // Счётчик команд, прилетевших сразу после подписки, — индикатор залипших
+  // retained-сообщений в брокере. В норме должен стоять на нуле.
+  mqttCfgSensor("mqtt_retained", "MQTT · подозрение на retained", "mqret",
+                "", "", "mdi:alert-decagram", true);
+
   // --- Фактическое состояние реле (только чтение) ---
   mqttCfgBinary("relay_light", "Свет R1",    "r1", "", "mdi:lightbulb");
   mqttCfgBinary("relay_uv",    "УФ R2",      "r2", "", "mdi:weather-sunny");
@@ -325,8 +346,20 @@ String mqttStateJson() {
   j += ",\"act\":";    j += String(S.ac_manual_temp, 0);
   j += ",\"acf\":";    j += S.ac_manual_speed;
   j += ",\"acsrc\":\"";
-  j += jsonEscape(acLastModeSrc);
+  j += jsonEscape(acLastModeSrc + " · " + agoStr(acLastModeMs));
   j += "\"";
+
+  // Источник и давность смены режима по каждому реле — те же данные, что на
+  // дашборде, но доступные автоматизациям и истории Home Assistant.
+  {
+    const char* key[4] = {"r1src","r2src","r3src","r4src"};
+    for (int i = 0; i < 4; i++) {
+      j += ",\""; j += key[i]; j += "\":\"";
+      j += jsonEscape(relayLastModeSrc[i] + " · " + agoStr(relayLastModeMs[i]));
+      j += "\"";
+    }
+  }
+  j += ",\"mqret\":"; j += mqttRetainedSuspects;
 
   j += ",\"day\":";    j += dayNow ? 1 : 0;
   j += ",\"verify\":"; j += acOffVerify ? 1 : 0;
@@ -419,6 +452,19 @@ void mqttCallback(char* topic, byte* payload, unsigned int len) {
   String cmd = (slash >= 0) ? t.substring(slash + 1) : t;
   DBG("[MQTT] cmd %s = %s", cmd.c_str(), p.c_str());
 
+  // Команда, пришедшая в первые секунды после subscribe, почти наверняка не
+  // от человека, а переигранное брокером retained-сообщение. Отмечаем это в
+  // источнике и в логе, иначе такие «самопроизвольные» переключения
+  // неотличимы от действий пользователя.
+  bool retainedSuspect = (millis() - mqttSubscribedMs) < MQTT_RETAINED_WINDOW_MS;
+  const char* srcTag = retainedSuspect ? "MQTT/HA (retained?)" : "MQTT/HA";
+  if (retainedSuspect) {
+    if (mqttRetainedSuspects < 65535) mqttRetainedSuspects++;
+    Serial.printf("[MQTT] ВНИМАНИЕ: '%s=%s' пришла через %lu мс после подписки — "
+                  "похоже на retained-сообщение, а не на действие пользователя\n",
+                  cmd.c_str(), p.c_str(), millis() - mqttSubscribedMs);
+  }
+
   // Режимы реле: текст из select сопоставляем с нашим 0/1/2.
   int8_t relayIdx = -1;
   if      (cmd == "light_mode") relayIdx = 0;
@@ -432,7 +478,8 @@ void mqttCallback(char* topic, byte* payload, unsigned int len) {
     else if (p.equalsIgnoreCase("OFF"))  m = 1;
     else if (p.equalsIgnoreCase("ON"))   m = 2;
     if (m <= 2) {
-      S.manual[relayIdx] = m;
+      // Через relaySetManual — источник попадёт в Serial, на дашборд и в HA.
+      relaySetManual((uint8_t)relayIdx, m, srcTag);
       saveSettings();
       applyControls();        // применяем сразу, не ждём следующего тика логики
       mqttPublishState();
@@ -443,9 +490,9 @@ void mqttCallback(char* topic, byte* payload, unsigned int len) {
   if (cmd == "ac_mode") {
     // Через acSetManual: смена режима попадёт в Serial с источником "MQTT/HA",
     // чтобы было видно, если режим переключает автоматизация Home Assistant.
-    if      (p.equalsIgnoreCase("off"))  acSetManual(1, "MQTT/HA");
-    else if (p.equalsIgnoreCase("cool")) acSetManual(2, "MQTT/HA");
-    else if (p.equalsIgnoreCase("auto")) acSetManual(0, "MQTT/HA");
+    if      (p.equalsIgnoreCase("off"))  acSetManual(1, srcTag);
+    else if (p.equalsIgnoreCase("cool")) acSetManual(2, srcTag);
+    else if (p.equalsIgnoreCase("auto")) acSetManual(0, srcTag);
     else return;
     ac_spam_mode = false;
     ac_raw_override = 0;
@@ -574,6 +621,7 @@ bool mqttTryConnect() {
   mqttFails = 0;
   mqtt.publish(mqttTopAvail.c_str(), "online", true);
   mqtt.subscribe((mqttTopCmd + "+").c_str());
+  mqttSubscribedMs = millis();   // отсюда отсчитываем окно retained-подозрений
   // HA мог перезапуститься и потерять устройство — публикуем конфиги заново
   // при каждом подключении. Операция идемпотентна.
   mqttPublishDiscovery();
