@@ -8,6 +8,37 @@ Versions come from the `FW_VERSION` string in the main sketch.
 Before the repository was published, history lived only in that string, so only
 the most recent releases are reconstructed here.
 
+## v3.7.1 — 2026-12-31
+
+Исправлено залипание температуры — влияло на управление обогревом.
+Fixed a stuck temperature reading that drove the heater.
+
+- **Температура и влажность теперь фильтруются независимо.** Счётчик отказов
+  был общий: пока влажность читалась, он сбрасывался, и температура,
+  отвергнутая фильтром скачков, никогда не доживала до порога
+  недостоверности. Показание замерзало на старом значении, а обогрев
+  продолжал регулироваться по нему — включая аварийный порог перегрева,
+  который при этом не срабатывал.
+  Temperature and humidity are now filtered independently. A shared failure
+  counter was reset by any successful humidity read, so a rejected temperature
+  never aged out: the value froze and kept driving the heater, including the
+  over-temperature cutoff, which could therefore never fire.
+- **У фильтра скачков появился выход.** Три согласованных между собой чтения
+  подряд принимаются как новый уровень. Раньше сравнение шло только с
+  последним принятым значением, поэтому реальный скачок — замена датчика,
+  перенос зонда, возврат после долгого молчания — отвергался бесконечно.
+  The spike filter can now escape: three mutually consistent readings are
+  accepted as a new level, instead of being rejected forever.
+- **Устаревшее показание больше не «воскресает».** При потере доверия к
+  датчику база сбрасывается, и первое правдоподобное чтение принимается
+  заново, а не сравнивается со старым значением.
+  A sensor that has lost trust re-baselines instead of resurrecting its stale
+  value.
+- Уведомления о скачках в Telegram ограничены по частоте: одно на серию плюс
+  кулдаун в минуту. При залипшем датчике бот слал сообщение каждые 3 секунды.
+  Spike notifications are rate-limited; a stuck sensor used to produce one
+  Telegram message every 3 seconds.
+
 ## v3.7.0 — 2026-12-28
 
 Диагностика: кто меняет ручные режимы.

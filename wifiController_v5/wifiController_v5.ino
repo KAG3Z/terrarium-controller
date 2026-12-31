@@ -146,7 +146,26 @@ LiquidCrystal_I2C lcd(LCD_ADDR,16,2);
 bool lcd_present = false;
 RTC_DS3231 rtc; bool rtc_ok=false;
 DHT dht1(PIN_DHT1,DHTTYPE), dht2(PIN_DHT2,DHTTYPE);
-const char* FW_VERSION = "Terrarium v3.7.0 2026-12-28 (диагностика источников режимов)";
+
+// Состояние фильтра ОДНОГО датчика DHT.
+// Температура и влажность фильтруются НЕЗАВИСИМО друг от друга. Раньше
+// счётчик отказов был общий: пока влажность читалась, он сбрасывался, и
+// отвергнутая по скачку температура никогда не признавалась устаревшей —
+// обогрев продолжал регулироваться по замороженному значению.
+struct DhtFilter {
+  float   lastT        = NAN;   // последнее ПРИНЯТОЕ значение температуры
+  float   lastH        = NAN;   // последняя ПРИНЯТАЯ влажность
+  float   candT        = NAN;   // кандидат на новый уровень температуры
+  uint8_t candCount    = 0;     // сколько подряд согласованных кандидатов набрано
+  uint8_t failT        = 0;     // подряд НЕ принятых температур (NaN или скачок)
+  uint8_t failH        = 0;     // подряд НЕ принятых влажностей
+  bool    spikeAlerted = false; // по текущей серии скачков уже слали Telegram
+  unsigned long lastAlertMs = 0;// когда последний раз слали (ограничение частоты)
+};
+
+static DhtFilter fltHot, fltShade;
+
+const char* FW_VERSION = "Terrarium v3.7.1 2026-12-31 (фикс залипания температуры)";
 
 // Состояние реле держим в памяти: digitalRead() по пину, настроенному как
 // OUTPUT, на ESP32 читает не уровень линии, а ноль (входной буфер отключён).
@@ -2532,102 +2551,143 @@ void lcdShowLines(const String &l1raw, const String &l2raw) {
 }
 
 // ---- Sensors & LCD ----
+
+
+// Уведомление по датчику с ограничением частоты: при залипшем датчике без
+// этого бот шлёт сообщение каждые 3 секунды (интервал опроса).
+// force=true — для событий, которые нельзя проглатывать (потеря доверия к датчику).
+static void dhtAlert(DhtFilter &f, const String &msg, bool force) {
+  const unsigned long COOLDOWN_MS = 60000;   // не чаще раза в минуту на датчик
+  unsigned long now = millis();
+  // Вычитание беззнаковых корректно переживает переполнение millis().
+  if (!force && f.lastAlertMs != 0 && (now - f.lastAlertMs) < COOLDOWN_MS) return;
+  f.lastAlertMs = now;
+  sendTelegramMessage(msg);
+}
+
+// Один цикл опроса и фильтрации для одного датчика.
+// outT/outH получают либо достоверное значение, либо NAN — если данных нет
+// слишком долго. Замороженное показание наружу не отдаётся никогда.
+static void dhtRead(DHT &dev, DhtFilter &f, const char *tag, const char *human,
+                    float &outT, float &outH)
+{
+  const uint8_t FAIL_REINIT   = 20;     // ~1 минута при интервале 3 с — передёрнуть датчик
+  const uint8_t FAIL_DEAD     = 60;     // ~3 минуты — признать показание недостоверным
+  const uint8_t SPIKE_CONFIRM = 3;      // столько согласованных чтений принимают новый уровень
+  const float   MAX_DELTA     = 5.0;    // макс. правдоподобный скачок за 3 с (°C)
+  const float   T_ABS_MIN     = -10.0;  // физически невозможные значения
+  const float   T_ABS_MAX     = 60.0;
+
+  float t = dev.readTemperature();
+  float h = dev.readHumidity();
+
+  // --- Влажность: фильтра скачков нет, только контроль живости ---
+  if (!isnan(h)) {
+    f.lastH = h;
+    f.failH = 0;
+  } else if (f.failH < 255) {
+    f.failH++;
+  }
+
+  // --- Температура ---
+  bool accepted = false;
+
+  if (isnan(t)) {
+    // Датчик не ответил. Серию скачков не начинаем и кандидата не трогаем:
+    // молчание линии — это не заявка на новый уровень.
+  } else if (t < T_ABS_MIN || t > T_ABS_MAX) {
+    // Физически невозможное значение — это брак линии, а не новый уровень,
+    // поэтому в кандидаты оно не попадает никогда, сколько бы раз ни пришло.
+    DBG("[DHT] %s spike REJECT (abs): %.1f °C вне диапазона", tag, (double)t);
+  } else if (isnan(f.lastT) || fabsf(t - f.lastT) <= MAX_DELTA) {
+    // Обычный случай: значение правдоподобно относительно принятого ранее.
+    // isnan(f.lastT) — первое чтение или ребейз после потери доверия.
+    accepted = true;
+  } else {
+    // Скачок. Два объяснения: помеха (следующее чтение вернётся к прежнему
+    // уровню) либо РЕАЛЬНАЯ смена уровня — замена датчика, перенос зонда,
+    // возврат после долгого молчания. Поэтому не отвергаем вечно, а копим
+    // подтверждения: несколько согласованных между собой чтений подряд
+    // означают новый уровень, а не помеху.
+    if (isnan(f.candT) || fabsf(t - f.candT) > MAX_DELTA) {
+      f.candT = t;                 // кандидаты между собой не сходятся — начинаем заново
+      f.candCount = 1;
+    } else {
+      f.candT = t;
+      if (f.candCount < 255) f.candCount++;
+    }
+
+    if (f.candCount >= SPIKE_CONFIRM) {
+      DBG("[DHT] %s новый уровень подтверждён: %.1f -> %.1f °C",
+          tag, (double)f.lastT, (double)t);
+      dhtAlert(f, String("ℹ️ ") + human + ": принят новый уровень " +
+                  String(f.lastT, 1) + " → " + String(t, 1) + " °C", false);
+      accepted = true;
+    } else {
+      DBG("[DHT] %s spike REJECT: %.1f -> %.1f (delta %.1f > %.1f), подтверждений %u/%u",
+          tag, (double)f.lastT, (double)t, (double)fabsf(t - f.lastT),
+          (double)MAX_DELTA, (unsigned)f.candCount, (unsigned)SPIKE_CONFIRM);
+      // Telegram — только на первом скачке серии (плюс общий кулдаун).
+      if (!f.spikeAlerted) {
+        f.spikeAlerted = true;
+        dhtAlert(f, String("⚠️ ") + human + ": отброшен скачок " +
+                    String(f.lastT, 1) + " → " + String(t, 1) + " °C", false);
+      }
+    }
+  }
+
+  if (accepted) {
+    f.lastT        = t;
+    f.failT        = 0;
+    f.candT        = NAN;
+    f.candCount    = 0;
+    f.spikeAlerted = false;
+  } else if (f.failT < 255) {
+    f.failT++;
+  }
+
+  // Передёргиваем датчик, если он молчит или бредит достаточно долго —
+  // по худшему из двух каналов.
+  uint8_t worst = (f.failT > f.failH) ? f.failT : f.failH;
+  if (worst == FAIL_REINIT || worst == 2 * FAIL_REINIT) {
+    DBG("[DHT] %s reinit, failT=%u failH=%u", tag, (unsigned)f.failT, (unsigned)f.failH);
+    dev.begin();
+  }
+
+  // Устаревшие данные наружу не отдаём: лучше честный NaN, по которому
+  // сработает аварийная ветка управления, чем замороженное значение, по
+  // которому обогрев будет греть вслепую.
+  if (f.failT >= FAIL_DEAD) {
+    if (!isnan(f.lastT)) {
+      DBG("[DHT] %s: температура устарела (%u отказов подряд), отдаём NaN",
+          tag, (unsigned)f.failT);
+      dhtAlert(f, String("⛔ ") + human + ": температура недостоверна — "
+                  "показание заморожено более 3 минут, управление по нему остановлено", true);
+      // Сбрасываем базу, чтобы первое же правдоподобное чтение было принято
+      // как новый уровень, а не сравнивалось со старым (иначе датчик
+      // «воскресает» с устаревшим значением).
+      f.lastT        = NAN;
+      f.candT        = NAN;
+      f.candCount    = 0;
+      f.spikeAlerted = false;
+    }
+    outT = NAN;
+  } else {
+    outT = f.lastT;
+  }
+
+  outH = (f.failH >= FAIL_DEAD) ? NAN : f.lastH;
+}
+
 void readSensors() {
-  static float last_tHot   = NAN;
-  static float last_hHot   = NAN;
-  static float last_tShade = NAN;
-  static float last_hShade = NAN;
+  dhtRead(dht1, fltHot,   "T1", "DHT1 (Прогрев)", tHot,   hHot);
+  dhtRead(dht2, fltShade, "T2", "DHT2 (Тень)",    tShade, hShade);
 
-  static uint8_t failHot   = 0;
-  static uint8_t failShade = 0;
-
-  const uint8_t FAIL_REINIT = 20;   // ~1 минута при интервале 3 сек
-  const uint8_t FAIL_DEAD   = 60;   // ~3 минуты
-  const float MAX_DELTA     = 5.0;  // макс. допустимый скачок за 3 сек (°C)
-  const float T_ABS_MIN     = -10.0; // физически невозможные значения
-  const float T_ABS_MAX     = 60.0;
-
-  float t1 = dht1.readTemperature();
-  float h1 = dht1.readHumidity();
-
-  // --- Фильтр DHT1 (Hot) ---
-  bool t1_valid = !isnan(t1);
-  bool h1_valid = !isnan(h1);
-
-  // Отбросить физически невозможные значения
-  if (t1_valid && (t1 < T_ABS_MIN || t1 > T_ABS_MAX)) {
-    DBG("[DHT] T1 spike REJECT (abs): %.1f °C out of range", (double)t1);
-    t1_valid = false;
-  }
-  // Отбросить резкий скачок температуры (если есть предыдущее показание)
-  if (t1_valid && !isnan(last_tHot) && fabsf(t1 - last_tHot) > MAX_DELTA) {
-    DBG("[DHT] T1 spike REJECT: %.1f -> %.1f (delta %.1f > %.1f)",
-        (double)last_tHot, (double)t1, (double)fabsf(t1 - last_tHot), (double)MAX_DELTA);
-    sendTelegramMessage("⚠️ DHT1 (Прогрев): отброшен скачок " + String(last_tHot, 1) + " → " + String(t1, 1) + " °C");
-    t1_valid = false;
-  }
-
-  if (t1_valid || h1_valid) {
-    failHot = 0;
-    if (t1_valid) last_tHot = t1;
-    if (h1_valid) last_hHot = h1;
-  } else {
-    if (failHot < 255) failHot++;
-    if (failHot == FAIL_REINIT || failHot == 2*FAIL_REINIT) {
-      DBG("[DHT] Reinit hot sensor, failHot=%u", (unsigned)failHot);
-      dht1.begin();
-    }
-  }
-
-  float t2 = dht2.readTemperature();
-  float h2 = dht2.readHumidity();
-
-  // --- Фильтр DHT2 (Shade) ---
-  bool t2_valid = !isnan(t2);
-  bool h2_valid = !isnan(h2);
-
-  if (t2_valid && (t2 < T_ABS_MIN || t2 > T_ABS_MAX)) {
-    DBG("[DHT] T2 spike REJECT (abs): %.1f °C out of range", (double)t2);
-    t2_valid = false;
-  }
-  if (t2_valid && !isnan(last_tShade) && fabsf(t2 - last_tShade) > MAX_DELTA) {
-    DBG("[DHT] T2 spike REJECT: %.1f -> %.1f (delta %.1f > %.1f)",
-        (double)last_tShade, (double)t2, (double)fabsf(t2 - last_tShade), (double)MAX_DELTA);
-    sendTelegramMessage("⚠️ DHT2 (Тень): отброшен скачок " + String(last_tShade, 1) + " → " + String(t2, 1) + " °C");
-    t2_valid = false;
-  }
-
-  if (t2_valid || h2_valid) {
-    failShade = 0;
-    if (t2_valid) last_tShade = t2;
-    if (h2_valid) last_hShade = h2;
-  } else {
-    if (failShade < 255) failShade++;
-    if (failShade == FAIL_REINIT || failShade == 2*FAIL_REINIT) {
-      DBG("[DHT] Reinit shade sensor, failShade=%u", (unsigned)failShade);
-      dht2.begin();
-    }
-  }
-
-  if (failHot >= FAIL_DEAD) {
-    tHot = NAN;
-    hHot = NAN;
-  } else {
-    tHot = last_tHot;
-    hHot = last_hHot;
-  }
-
-  if (failShade >= FAIL_DEAD) {
-    tShade = NAN;
-    hShade = NAN;
-  } else {
-    tShade = last_tShade;
-    hShade = last_hShade;
-  }
-
-  DBG("[DHT] T1=%.1f H1=%.0f (fail=%u) | T2=%.1f H2=%.0f (fail=%u)",
-      (double)tHot,   (double)hHot,   (unsigned)failHot,
-      (double)tShade, (double)hShade, (unsigned)failShade);
+  DBG("[DHT] T1=%.1f H1=%.0f (failT=%u failH=%u) | T2=%.1f H2=%.0f (failT=%u failH=%u)",
+      (double)tHot,   (double)hHot,
+      (unsigned)fltHot.failT,   (unsigned)fltHot.failH,
+      (double)tShade, (double)hShade,
+      (unsigned)fltShade.failT, (unsigned)fltShade.failH);
 }
 
 void lcdSensorsScreen(){
